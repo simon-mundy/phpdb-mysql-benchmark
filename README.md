@@ -10,8 +10,9 @@ Designed for cases where you need to benchmark N versions or forks of the same l
 git clone git@github.com:peptolab/benchpress.git
 cd benchpress
 composer install
-composer setup    # generates subjects/ from config.php
-composer report   # runs benchmarks, prints comparison table
+composer setup       # generates subjects/ from config.php
+cp .env.example .env # create your database credentials
+composer report      # runs benchmarks, prints comparison table
 ```
 
 ## How It Works
@@ -28,10 +29,16 @@ composer report   # runs benchmarks, prints comparison table
 Each subject is a library to benchmark, with its Composer dependencies:
 
 ```php
-'my-fork' => [
-    'name'         => 'My Fork',
+'my-package-stable' => [
+    'name'         => 'My Package Stable',
     'require'      => [
-        'myvendor/my-package' => 'dev-main',
+        'myvendor/my-package' => '1.0.0',
+    ],
+],
+'my-package-test' => [
+    'name'         => 'My Package Test',
+    'require'      => [
+        'myvendor/my-package' => 'dev-test',
     ],
     'repositories' => [
         [
@@ -44,7 +51,7 @@ Each subject is a library to benchmark, with its Composer dependencies:
 
 ### 2. Define a benchmark interface
 
-Create an interface in `benchmarks/Bench/` that defines the contract all subjects must honour. This guarantees every subject runs the same set of tests:
+Create an interface in `benchmarks/Bench/` that defines all benchmark methods. This guarantees every subject runs the same set of tests:
 
 ```php
 namespace Benchpress\Bench;
@@ -67,14 +74,14 @@ namespace Benchpress\Bench;
 use Benchpress\AbstractBench;
 use PhpBench\Attributes as Bench;
 
-class MyForkSelectBench extends AbstractBench implements SelectBenchInterface
+class MyPackageStableBench extends AbstractBench implements SelectBenchInterface
 {
     /**
      * Matches the key in config.php.
      */
     protected function getSubjectKey(): string
     {
-        return 'my-fork';
+        return 'my-package-stable';
     }
 
     #[Bench\Revs(1000)]
@@ -109,26 +116,6 @@ See `examples/` for a complete working example.
 | `composer report:csv` | Run + output CSV |
 | `composer report:json` | Run + output JSON |
 | `composer clean` | Remove subjects, stored results, reports |
-
-## Project Structure
-
-```
-benchpress/
-├── config.php          # Subject definitions (THE config)
-├── benchmarks/
-│   ├── AbstractBench.php         # Thin base class (autoloader + init hook)
-│   ├── Bench/                    # Your benchmark classes go here
-│   └── bootstrap.php             # PHPBench bootstrap
-├── subjects/                     # Auto-generated (gitignored)
-│   ├── stable/vendor/
-│   └── beta/vendor/
-├── examples/                     # Reference examples
-├── reports/                      # Generated output
-├── bin/setup                     # Subject generator script
-├── bin/report                    # Comparison report generator
-├── composer.json                 # Harness deps (phpbench only)
-└── phpbench.json                 # PHPBench config
-```
 
 ## Requirements
 
