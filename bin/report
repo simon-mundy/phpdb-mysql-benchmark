@@ -1,0 +1,199 @@
+#!/usr/bin/env php
+<?php
+
+/**
+ * Benchpress report generator.
+ *
+ * Runs PHPBench, captures the XML dump, and produces a side-by-side
+ * comparison matrix with subjects as columns and tests as rows.
+ *
+ * Usage:
+ *   php bin/report [--format=cli|md|csv|json] [-- phpbench args...]
+ *
+ * Examples:
+ *   php bin/report                          # CLI table
+ *   php bin/report --format=md              # Markdown table
+ *   php bin/report --format=json            # JSON output
+ *   php bin/report -- --group=select        # Pass args to PHPBench
+ */
+
+declare(strict_types=1);
+
+require_once dirname(__DIR__) . '/vendor/autoload.php';
+
+use Benchpress\Report\MemoryProfiler;
+use Benchpress\Report\ResultRenderer;
+use Benchpress\Report\TimeFormatter;
+
+/**
+ * Parse arguments.
+ */
+
+$format = 'cli';
+$phpbenchArgs = [];
+$pastSeparator = false;
+
+foreach (array_slice($argv, 1) as $arg) {
+    if ($arg === '--') {
+        $pastSeparator = true;
+        continue;
+    }
+
+    if (!$pastSeparator && str_starts_with($arg, '--format=')) {
+        $format = substr($arg, 9);
+        continue;
+    }
+
+    if ($pastSeparator) {
+        $phpbenchArgs[] = $arg;
+    }
+}
+
+if (!in_array($format, ['cli', 'md', 'csv', 'json'], true)) {
+    fwrite(STDERR, "Unknown format: {$format}. Use: cli, md, csv, json\n");
+    exit(1);
+}
+
+/**
+ * Run PHPBench with XML dump.
+ */
+
+$dumpFile = tempnam(sys_get_temp_dir(), 'benchpress_') . '.xml';
+$phpbenchBin = dirname(__DIR__) . '/vendor/bin/phpbench';
+
+$cmd = sprintf(
+    'XDEBUG_MODE=off %s run --dump-file=%s --progress=dots %s 2>&1',
+    escapeshellarg($phpbenchBin),
+    escapeshellarg($dumpFile),
+    implode(' ', array_map('escapeshellarg', $phpbenchArgs)),
+);
+
+fwrite(STDERR, "Running benchmarks...\n");
+passthru($cmd, $exitCode);
+fwrite(STDERR, "\n");
+
+if ($exitCode !== 0 || !file_exists($dumpFile)) {
+    fwrite(STDERR, "PHPBench failed (exit code {$exitCode}).\n");
+    @unlink($dumpFile);
+    exit(1);
+}
+
+/**
+ * Parse XML output.
+ */
+
+$xml = simplexml_load_file($dumpFile);
+@unlink($dumpFile);
+
+if ($xml === false) {
+    fwrite(STDERR, "Failed to parse XML output.\n");
+    exit(1);
+}
+
+$config = file_exists(dirname(__DIR__) . '/config.php')
+    ? require dirname(__DIR__) . '/config.php'
+    : ['subjects' => []];
+
+/**
+ * Build a lookup: class short name → subject display name.
+ */
+$subjectNames = [];
+foreach ($config['subjects'] as $key => $subject) {
+    $subjectNames[$key] = $subject['name'] ?? $key;
+}
+
+/**
+ * Extract results.
+ *
+ * Structure: $results[methodName][subjectLabel] = stats
+ *            $memoryResults[methodName][subjectLabel] = peakBytes
+ */
+$results = [];
+$memoryResults = [];
+$subjects = [];
+$benchmarkClasses = [];
+
+foreach ($xml->suite->benchmark ?? [] as $benchmark) {
+    $class = (string) $benchmark['class'];
+
+    $subjectLabel = basename(str_replace('\\', '/', $class));
+
+    if (class_exists($class) && is_subclass_of($class, \Benchpress\AbstractBench::class)) {
+        $refMethod = (new ReflectionClass($class))->getMethod('getSubjectKey');
+        $refMethod->setAccessible(true);
+        $subjectKey = $refMethod->invoke((new ReflectionClass($class))->newInstanceWithoutConstructor());
+
+        if (isset($subjectNames[$subjectKey])) {
+            $subjectLabel = $subjectNames[$subjectKey];
+        }
+    }
+
+    if (!in_array($subjectLabel, $subjects, true)) {
+        $subjects[] = $subjectLabel;
+    }
+
+    $benchmarkClasses[$class] = $subjectLabel;
+
+    foreach ($benchmark->subject ?? [] as $subject) {
+        $method = (string) $subject['name'];
+
+        foreach ($subject->variant ?? [] as $variant) {
+            $stats = $variant->stats;
+            if ($stats === null) {
+                continue;
+            }
+
+            $results[$method][$subjectLabel] = [
+                'mean'   => (float) $stats['mean'],
+                'mode'   => (float) ($stats['mode'] ?? $stats['mean']),
+                'min'    => (float) $stats['min'],
+                'max'    => (float) $stats['max'],
+                'stdev'  => (float) $stats['stdev'],
+                'rstdev' => (float) ($stats['rstdev'] ?? 0),
+            ];
+        }
+    }
+}
+
+if (empty($results)) {
+    fwrite(STDERR, "No benchmark results found.\n");
+    exit(0);
+}
+
+ksort($results);
+
+/**
+ * Profile peak memory in isolated subprocesses.
+ */
+
+fwrite(STDERR, "Profiling peak memory...\n");
+$profiler = new MemoryProfiler(dirname(__DIR__) . '/benchmarks/bootstrap.php');
+$methods  = array_keys($results);
+
+foreach ($benchmarkClasses as $class => $subjectLabel) {
+    foreach ($methods as $method) {
+        if (! method_exists($class, $method)) {
+            continue;
+        }
+
+        $mem = $profiler->measure($class, $method);
+        if ($mem !== null) {
+            $memoryResults[$method][$subjectLabel] = $mem;
+        }
+    }
+}
+
+ksort($memoryResults);
+
+/**
+ * Output in the requested format.
+ */
+
+$renderer = new ResultRenderer();
+
+echo match ($format) {
+    'cli'  => $renderer->renderCli($results, $subjects, $memoryResults),
+    'md'   => $renderer->renderMarkdown($results, $subjects, $memoryResults),
+    'csv'  => $renderer->renderCsv($results, $subjects, $memoryResults),
+    'json' => $renderer->renderJson($results, $subjects, $memoryResults),
+};

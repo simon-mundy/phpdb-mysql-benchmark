@@ -1,0 +1,9 @@
+/.env
+/vendor/
+/subjects/
+/.phpbench/
+/reports/*.md
+/reports/*.csv
+/reports/*.html
+/.phpunit.cache
+/.phpcs-cache
